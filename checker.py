@@ -17,7 +17,6 @@ SOURCES = [
     "https://raw.githubusercontent.com/mianfeifq/share/main/README.md"
 ]
 
-# Глобальные переменные для потокобезопасного логирования ошибок curl
 curl_error_lock = threading.Lock()
 curl_error_count = 0
 
@@ -45,7 +44,6 @@ def parse_proxy(link):
                     'uuid': data.get('id'),
                     'network': data.get('net', 'tcp'),
                     'security': data.get('tls') or 'none',
-                    # ИСПРАВЛЕНИЕ 1: Корректный fallback для SNI, исключающий пустые строки
                     'sni': data.get('sni') or data.get('host') or data.get('add') or '',
                     'path': data.get('path', ''),
                     'host': data.get('host', ''),
@@ -101,7 +99,7 @@ def parse_proxy(link):
             parsed = urllib.parse.urlparse(link)
             method, password, address, port = '', '', '', ''
             
-            # Попытка 1: SIP002 (userinfo закодирован как base64(method:password))
+            # Попытка 1: SIP002
             try:
                 decoded_user = get_base64_decoded(parsed.username)
                 if ':' in decoded_user:
@@ -111,7 +109,7 @@ def parse_proxy(link):
             except Exception:
                 pass
 
-            # Попытка 2: Legacy формат (вся строка после ss:// до # закодирована как base64(method:password@host:port))
+            # Попытка 2: Legacy формат
             if not method or not password or not address:
                 try:
                     payload = link[5:]
@@ -216,11 +214,17 @@ def build_config(data, socks_port):
 
     elif data['protocol'] == 'shadowsocks':
         outbound["settings"] = {
-            "servers": [{"address": data['address'], "port": data['port'], "method": data['method'], "password": data['password'], "level": 0}]
+            "servers": [{
+                "address": data['address'], 
+                "port": data['port'], 
+                "method": data['method'], 
+                "password": data['password'], 
+                "level": 0
+            }]
         }
 
     return {
-        "log": {"loglevel": "none"},
+        "log": {"loglevel": "error"},
         "inbounds": [inbound],
         "outbounds": [outbound]
     }
@@ -228,9 +232,12 @@ def build_config(data, socks_port):
 def test_proxy(link, data, socks_port, port_queue):
     global curl_error_count
     config_path = f"/tmp/xray_config_{socks_port}.json"
+    config_dict = None
+    
     try:
+        config_dict = build_config(data, socks_port)
         with open(config_path, 'w') as f:
-            json.dump(build_config(data, socks_port), f)
+            json.dump(config_dict, f)
     except Exception as e:
         print(f"[{socks_port}] Config write error: {e}")
         port_queue.put(socks_port)
@@ -238,21 +245,25 @@ def test_proxy(link, data, socks_port, port_queue):
 
     proc = None
     try:
-        # ИСПРАВЛЕНИЕ 3: DEVNULL для stdout предотвращает переполнение буфера в многопоточной среде
+        # text=True гарантирует, что stderr будет строкой, а не байтами
         proc = subprocess.Popen(
             ['./xray', 'run', '-c', config_path],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE
+            stderr=subprocess.PIPE,
+            text=True
         )
         
         time.sleep(1.5)
         
         if proc.poll() is not None:
             stdout, stderr = proc.communicate()
-            print(f"[{socks_port}] Xray crashed for {data['address']}:{data['port']} ({data['protocol']}). Error: {stderr.decode().strip()}")
+            print(f"[{socks_port}] Xray crashed immediately. Target: {data['address']}:{data['port']} ({data['protocol']})")
+            print(f"  -> ReturnCode: {proc.returncode}")
+            print(f"  -> Stderr: {repr(stderr)}")
+            if config_dict:
+                print(f"  -> Config snippet: {json.dumps(config_dict)[:300]}...")
             return None
 
-        # ИСПРАВЛЕНИЕ 2: Расширенный список URL для обхода блокировок Google в азиатских прокси
         test_urls = [
             'http://www.gstatic.com/generate_204',
             'http://cp.cloudflare.com/generate_204',
@@ -260,7 +271,6 @@ def test_proxy(link, data, socks_port, port_queue):
             'http://clients3.google.com/generate_204'
         ]
         
-        # ИСПРАВЛЕНИЕ 2: Расширенный список валидных HTTP-кодов
         valid_codes = ('200', '204', '301', '302')
         
         for url in test_urls:
@@ -292,7 +302,6 @@ def test_proxy(link, data, socks_port, port_queue):
                         'original_b64': data.get('original_b64', '')
                     }
                 else:
-                    # ИСПРАВЛЕНИЕ 4: Потокобезопасное логирование первых 5 ошибок curl
                     with curl_error_lock:
                         if curl_error_count < 5:
                             curl_error_count += 1
@@ -314,7 +323,6 @@ def test_proxy(link, data, socks_port, port_queue):
     except Exception as e:
         print(f"[{socks_port}] Test proxy exception: {e}")
     finally:
-        # ГАРАНТИРОВАННЫЙ порядок очистки: 1. Процесс, 2. Файл, 3. Возврат порта
         if proc:
             proc.terminate()
             try:
@@ -337,13 +345,28 @@ def test_proxy(link, data, socks_port, port_queue):
     return None
 
 def main():
-    if not os.path.exists('./xray'):
-        print("ERROR: ./xray binary not found in current directory!")
-        print("Files in current directory:", os.listdir('.'))
+    print("="*60)
+    print("DIAGNOSTIC: Checking environment...")
+    print(f"Current directory: {os.getcwd()}")
+    print(f"Files in directory: {os.listdir('.')}")
+    
+    xray_path = './xray'
+    if os.path.exists(xray_path):
+        size = os.path.getsize(xray_path)
+        print(f"Xray binary found. Size: {size} bytes.")
+        try:
+            os.chmod(xray_path, 0o755)
+            version_result = subprocess.run([xray_path, 'version'], capture_output=True, text=True, timeout=5)
+            print(f"Xray version check: returncode={version_result.returncode}")
+            print(f"  stdout: {version_result.stdout.strip()}")
+            print(f"  stderr: {version_result.stderr.strip()}")
+        except Exception as e:
+            print(f"Failed to run Xray version: {e}")
+    else:
+        print("ERROR: ./xray binary NOT FOUND!")
         sys.exit(1)
-    
-    os.chmod('./xray', 0o755)
-    
+    print("="*60)
+
     print("Fetching proxy lists...")
     raw_links = set()
     for url in SOURCES:
