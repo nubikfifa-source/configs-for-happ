@@ -7,6 +7,7 @@ import random
 import urllib.parse
 import subprocess
 import threading
+import shutil
 from queue import Queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -17,8 +18,19 @@ SOURCES = [
     "https://raw.githubusercontent.com/mianfeifq/share/main/README.md"
 ]
 
+# Папка для логов крашей Xray
+CRASH_LOG_DIR = "/tmp/xray_crash_logs"
+os.makedirs(CRASH_LOG_DIR, exist_ok=True)
+
+# Файл, куда будет сохранён первый упавший лог для загрузки как артефакт
+FIRST_CRASH_LOG = "/tmp/first_xray_crash.log"
+if os.path.exists(FIRST_CRASH_LOG):
+    os.remove(FIRST_CRASH_LOG)
+
 curl_error_lock = threading.Lock()
 curl_error_count = 0
+first_crash_lock = threading.Lock()
+first_crash_saved = False
 
 def get_base64_decoded(text):
     try:
@@ -99,7 +111,6 @@ def parse_proxy(link):
             parsed = urllib.parse.urlparse(link)
             method, password, address, port = '', '', '', ''
             
-            # Попытка 1: SIP002 (userinfo закодирован как base64(method:password))
             try:
                 decoded_user = get_base64_decoded(parsed.username)
                 if ':' in decoded_user:
@@ -109,7 +120,6 @@ def parse_proxy(link):
             except Exception:
                 pass
 
-            # Попытка 2: Legacy формат (вся строка после ss:// до # закодирована как base64(method:password@host:port))
             if not method or not password or not address:
                 try:
                     payload = link[5:]
@@ -148,7 +158,10 @@ def parse_proxy(link):
     return None
 
 def build_config(data, socks_port):
-    # Убран sniffing, так как он часто вызывает нестабильность в кастомных сборках Xray
+    # ВАЖНО: Xray теперь пишет логи в файлы — это единственный способ увидеть ошибку при коде 23
+    access_log = f"{CRASH_LOG_DIR}/access_{socks_port}.log"
+    error_log = f"{CRASH_LOG_DIR}/error_{socks_port}.log"
+    
     inbound = {
         "port": socks_port,
         "listen": "127.0.0.1",
@@ -224,14 +237,90 @@ def build_config(data, socks_port):
         }
 
     return {
-        "log": {"loglevel": "warning"},
+        "log": {
+            "loglevel": "debug",
+            "access": access_log,
+            "error": error_log
+        },
         "inbounds": [inbound],
         "outbounds": [outbound]
     }
 
+def save_first_crash(socks_port, data, config_dict, error_log_path):
+    """Сохраняет первый упавший лог в отдельный файл для загрузки как артефакт."""
+    global first_crash_saved
+    with first_crash_lock:
+        if first_crash_saved:
+            return
+        first_crash_saved = True
+    
+    try:
+        with open(FIRST_CRASH_LOG, 'w', encoding='utf-8') as f:
+            f.write("=" * 80 + "\n")
+            f.write("FIRST XRAY CRASH LOG\n")
+            f.write("=" * 80 + "\n")
+            f.write(f"Port: {socks_port}\n")
+            f.write(f"Target: {data['address']}:{data['port']} ({data['protocol']})\n")
+            f.write(f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write("=" * 80 + "\n\n")
+            
+            f.write("--- FULL CONFIG ---\n")
+            f.write(json.dumps(config_dict, indent=2, ensure_ascii=False))
+            f.write("\n\n")
+            
+            f.write("--- XRAY ERROR LOG ---\n")
+            if os.path.exists(error_log_path):
+                try:
+                    with open(error_log_path, 'r', encoding='utf-8', errors='replace') as ef:
+                        content = ef.read()
+                        f.write(content if content else "(error log is empty)")
+                except Exception as e:
+                    f.write(f"Failed to read error log: {e}")
+            else:
+                f.write(f"(error log file does not exist at {error_log_path})")
+            f.write("\n\n")
+            
+            f.write("--- XRAY ACCESS LOG ---\n")
+            access_log_path = f"{CRASH_LOG_DIR}/access_{socks_port}.log"
+            if os.path.exists(access_log_path):
+                try:
+                    with open(access_log_path, 'r', encoding='utf-8', errors='replace') as af:
+                        content = af.read()
+                        f.write(content if content else "(access log is empty)")
+                except Exception as e:
+                    f.write(f"Failed to read access log: {e}")
+            else:
+                f.write(f"(access log file does not exist at {access_log_path})")
+            f.write("\n\n")
+            
+            f.write("--- DIRECTORY LISTING ---\n")
+            try:
+                result = subprocess.run(['ls', '-la', CRASH_LOG_DIR], capture_output=True, text=True)
+                f.write(result.stdout)
+            except Exception as e:
+                f.write(f"Failed to list directory: {e}")
+            f.write("\n")
+            
+            f.write("--- XRAY BINARY INFO ---\n")
+            try:
+                result = subprocess.run(['./xray', 'version'], capture_output=True, text=True, timeout=5)
+                f.write(f"stdout: {result.stdout}\n")
+                f.write(f"stderr: {result.stderr}\n")
+                f.write(f"returncode: {result.returncode}\n")
+            except Exception as e:
+                f.write(f"Failed to get xray version: {e}\n")
+        
+        print(f"\n{'!'*80}")
+        print(f"FIRST CRASH LOG SAVED TO: {FIRST_CRASH_LOG}")
+        print(f"{'!'*80}\n")
+    except Exception as e:
+        print(f"Failed to save first crash log: {e}")
+
 def test_proxy(link, data, socks_port, port_queue):
     global curl_error_count
     config_path = f"/tmp/xray_config_{socks_port}.json"
+    error_log_path = f"{CRASH_LOG_DIR}/error_{socks_port}.log"
+    access_log_path = f"{CRASH_LOG_DIR}/access_{socks_port}.log"
     config_dict = None
     
     try:
@@ -245,24 +334,32 @@ def test_proxy(link, data, socks_port, port_queue):
 
     proc = None
     try:
-        # ВАЖНО: Перехватываем И stdout, И stderr, чтобы не пропустить ошибку, 
-        # если Xray выводит её в stdout (что объясняет пустой stderr в логах)
         proc = subprocess.Popen(
             ['./xray', 'run', '-c', config_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
         )
         
         time.sleep(1.5)
         
         if proc.poll() is not None:
-            output = proc.stdout.read() if proc.stdout else ""
-            print(f"[{socks_port}] Xray crashed immediately. Target: {data['address']}:{data['port']} ({data['protocol']})")
-            print(f"  -> ReturnCode: {proc.returncode}")
-            print(f"  -> Output: {repr(output)}")
-            if config_dict:
-                print(f"  -> Full Config: {json.dumps(config_dict, indent=2)}")
+            # Xray упал — сохраняем первый лог для артефакта
+            save_first_crash(socks_port, data, config_dict, error_log_path)
+            
+            # Краткий вывод в консоль
+            error_content = ""
+            if os.path.exists(error_log_path):
+                try:
+                    with open(error_log_path, 'r', encoding='utf-8', errors='replace') as ef:
+                        error_content = ef.read().strip()
+                except Exception:
+                    pass
+            
+            print(f"[{socks_port}] Xray crashed. ReturnCode: {proc.returncode}")
+            if error_content:
+                print(f"  -> Error log: {error_content[:500]}")
+            else:
+                print(f"  -> Error log is empty. Check artifact: {FIRST_CRASH_LOG}")
             return None
 
         test_urls = [
@@ -324,7 +421,6 @@ def test_proxy(link, data, socks_port, port_queue):
     except Exception as e:
         print(f"[{socks_port}] Test proxy exception: {e}")
     finally:
-        # 1. ГАРАНТИРОВАННО завершаем процесс Xray ПЕРЕД возвратом порта
         if proc:
             proc.terminate()
             try:
@@ -336,23 +432,23 @@ def test_proxy(link, data, socks_port, port_queue):
                 except Exception:
                     pass
         
-        # 2. Удаляем временный файл
-        if os.path.exists(config_path):
-            try:
-                os.remove(config_path)
-            except Exception:
-                pass
+        # Удаляем временные файлы
+        for path in [config_path, error_log_path, access_log_path]:
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
         
-        # 3. Возвращаем порт в очередь строго в самой последней строке блока finally
         port_queue.put(socks_port)
 
     return None
 
 def main():
-    print("="*60)
+    print("=" * 60)
     print("DIAGNOSTIC: Checking environment...")
     print(f"Current directory: {os.getcwd()}")
-    print(f"Files in directory: {os.listdir('.')}")
+    print(f"Crash log directory: {CRASH_LOG_DIR}")
     
     xray_path = './xray'
     if os.path.exists(xray_path):
@@ -361,22 +457,13 @@ def main():
         try:
             os.chmod(xray_path, 0o755)
             version_result = subprocess.run([xray_path, 'version'], capture_output=True, text=True, timeout=5)
-            print(f"Xray version check: returncode={version_result.returncode}")
-            print(f"  stdout: {version_result.stdout.strip()}")
-            print(f"  stderr: {version_result.stderr.strip()}")
+            print(f"Xray version: {version_result.stdout.strip()}")
         except Exception as e:
             print(f"Failed to run Xray version: {e}")
     else:
         print("ERROR: ./xray binary NOT FOUND!")
         sys.exit(1)
-
-    print("Checking for curl...")
-    curl_check = subprocess.run(['curl', '--version'], capture_output=True, text=True)
-    if curl_check.returncode != 0:
-        print("WARNING: curl might not be installed or working correctly.")
-    else:
-        print("curl is available.")
-    print("="*60)
+    print("=" * 60)
 
     print("Fetching proxy lists...")
     raw_links = set()
@@ -404,8 +491,6 @@ def main():
             valid_links.append((link, data))
 
     print(f"Valid parsed proxies: {len(valid_links)}")
-    if valid_links:
-        print("Sample parsed proxy:", valid_links[0][1])
     
     random.shuffle(valid_links)
     to_test = valid_links[:500]
@@ -428,6 +513,14 @@ def main():
                 results.append(res)
 
     print(f"Working proxies found: {len(results)}")
+    
+    # Копируем файл первого краша в рабочую директорию для GitHub Actions
+    if os.path.exists(FIRST_CRASH_LOG):
+        try:
+            shutil.copy(FIRST_CRASH_LOG, './xray_crash_log.txt')
+            print(f"Crash log copied to ./xray_crash_log.txt for artifact upload")
+        except Exception as e:
+            print(f"Failed to copy crash log: {e}")
     
     if len(results) < 5:
         print("Less than 5 working proxies found. Keeping old sub.txt if it exists.")
