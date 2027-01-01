@@ -15,28 +15,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Remove fake xray and download OFFICIAL version
+      - name: Download OFFICIAL Xray to temp directory
         run: |
-          echo "🧹 Удаляем фейковый xray..."
+          echo "🧹 Удаление любых следов фейкового xray..."
           rm -f ./xray ./xray.zip
           
-          # Если xray был в Git, удаляем его из отслеживания
-          if git ls-files | grep -q "^xray$"; then
-            git rm --cached ./xray || true
-            git commit -m "chore: remove fake xray binary" || true
-            git push || true
-          fi
-          
-          echo "⬇️ Скачиваем НАСТОЯЩИЙ Xray-core с XTLS..."
-          curl -sL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          echo "⬇️ Скачиваем НАСТОЯЩИЙ Xray-core во временную папку..."
+          mkdir -p /tmp/xray-bin
+          curl -sL -o /tmp/xray-bin/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           
           echo "📦 Распаковка..."
-          unzip -o xray.zip xray
-          chmod +x xray
-          rm -f xray.zip
+          unzip -o /tmp/xray-bin/xray.zip -d /tmp/xray-bin/
+          chmod +x /tmp/xray-bin/xray
+          rm -f /tmp/xray-bin/xray.zip
           
           echo "✅ Проверка версии (должна быть go1.22.x или go1.23.x):"
-          ./xray version
+          /tmp/xray-bin/xray version
+          
+          echo "🔍 Проверка размера файла:"
+          ls -lh /tmp/xray-bin/xray
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -49,6 +46,8 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run proxy checker
+        env:
+          XRAY_PATH: /tmp/xray-bin/xray
         run: python checker.py
 
       - name: Commit and push if changed
