@@ -6,6 +6,7 @@ import base64
 import random
 import urllib.parse
 import subprocess
+import threading
 from queue import Queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -15,6 +16,10 @@ SOURCES = [
     "https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/v2",
     "https://raw.githubusercontent.com/mianfeifq/share/main/README.md"
 ]
+
+# Глобальные переменные для потокобезопасного логирования ошибок curl
+curl_error_lock = threading.Lock()
+curl_error_count = 0
 
 def get_base64_decoded(text):
     try:
@@ -40,7 +45,8 @@ def parse_proxy(link):
                     'uuid': data.get('id'),
                     'network': data.get('net', 'tcp'),
                     'security': data.get('tls') or 'none',
-                    'sni': data.get('sni', data.get('add', '')),
+                    # ИСПРАВЛЕНИЕ 1: Корректный fallback для SNI, исключающий пустые строки
+                    'sni': data.get('sni') or data.get('host') or data.get('add') or '',
                     'path': data.get('path', ''),
                     'host': data.get('host', ''),
                     'name': data.get('ps', 'VMess'),
@@ -95,7 +101,7 @@ def parse_proxy(link):
             parsed = urllib.parse.urlparse(link)
             method, password, address, port = '', '', '', ''
             
-            # Attempt 1: SIP002 (userinfo is base64(method:password))
+            # Попытка 1: SIP002 (userinfo закодирован как base64(method:password))
             try:
                 decoded_user = get_base64_decoded(parsed.username)
                 if ':' in decoded_user:
@@ -105,10 +111,10 @@ def parse_proxy(link):
             except Exception:
                 pass
 
-            # Attempt 2: Legacy format (everything after ss:// up to # is base64(method:password@host:port))
+            # Попытка 2: Legacy формат (вся строка после ss:// до # закодирована как base64(method:password@host:port))
             if not method or not password or not address:
                 try:
-                    payload = link[5:] # remove 'ss://'
+                    payload = link[5:]
                     if '#' in payload:
                         payload = payload.split('#')[0]
                     
@@ -119,7 +125,6 @@ def parse_proxy(link):
                             method, password = user_part.split(':', 1)
                         
                         if ':' in host_part:
-                            # Handle IPv6 [::1]:port or standard host:port
                             if host_part.startswith('[') and ']' in host_part:
                                 address = host_part.split(']')[0] + ']'
                                 port = int(host_part.split(']:')[-1])
@@ -221,34 +226,44 @@ def build_config(data, socks_port):
     }
 
 def test_proxy(link, data, socks_port, port_queue):
+    global curl_error_count
     config_path = f"/tmp/xray_config_{socks_port}.json"
     try:
         with open(config_path, 'w') as f:
             json.dump(build_config(data, socks_port), f)
-    except Exception:
+    except Exception as e:
+        print(f"[{socks_port}] Config write error: {e}")
         port_queue.put(socks_port)
         return None
 
     proc = None
     try:
+        # ИСПРАВЛЕНИЕ 3: DEVNULL для stdout предотвращает переполнение буфера в многопоточной среде
         proc = subprocess.Popen(
             ['./xray', 'run', '-c', config_path],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+            stderr=subprocess.PIPE
         )
         
         time.sleep(1.5)
         
         if proc.poll() is not None:
+            stdout, stderr = proc.communicate()
+            print(f"[{socks_port}] Xray crashed for {data['address']}:{data['port']} ({data['protocol']}). Error: {stderr.decode().strip()}")
             return None
 
-        urls_to_test = [
+        # ИСПРАВЛЕНИЕ 2: Расширенный список URL для обхода блокировок Google в азиатских прокси
+        test_urls = [
             'http://www.gstatic.com/generate_204',
-            'http://clients3.google.com/generate_204',
-            'http://www.google.com/generate_204'
+            'http://cp.cloudflare.com/generate_204',
+            'http://connectivitycheck.platform.hicloud.com/generate_204',
+            'http://clients3.google.com/generate_204'
         ]
         
-        for url in urls_to_test:
+        # ИСПРАВЛЕНИЕ 2: Расширенный список валидных HTTP-кодов
+        valid_codes = ('200', '204', '301', '302')
+        
+        for url in test_urls:
             try:
                 start_time = time.time()
                 
@@ -266,8 +281,9 @@ def test_proxy(link, data, socks_port, port_queue):
                 )
                 
                 ping = int((time.time() - start_time) * 1000)
+                http_code = result.stdout.strip()
                 
-                if result.stdout.strip() in ('200', '204'):
+                if http_code in valid_codes:
                     return {
                         'link': link, 
                         'name': data.get('name', 'Proxy'), 
@@ -275,12 +291,30 @@ def test_proxy(link, data, socks_port, port_queue):
                         'protocol': data['protocol'],
                         'original_b64': data.get('original_b64', '')
                     }
-            except Exception:
-                continue
+                else:
+                    # ИСПРАВЛЕНИЕ 4: Потокобезопасное логирование первых 5 ошибок curl
+                    with curl_error_lock:
+                        if curl_error_count < 5:
+                            curl_error_count += 1
+                            current_count = curl_error_count
+                            print(f"[CURL FAIL #{current_count}] Port: {socks_port}, Target: {data['address']}:{data['port']}, URL: {url}")
+                            print(f"  -> ReturnCode: {result.returncode}, HTTP: {http_code}, Stderr: {result.stderr.strip()}")
+                            
+            except subprocess.TimeoutExpired:
+                with curl_error_lock:
+                    if curl_error_count < 5:
+                        curl_error_count += 1
+                        print(f"[CURL FAIL #{curl_error_count}] Port: {socks_port}, Target: {data['address']}:{data['port']}, Error: Subprocess Timeout (6s)")
+            except Exception as e:
+                with curl_error_lock:
+                    if curl_error_count < 5:
+                        curl_error_count += 1
+                        print(f"[CURL FAIL #{curl_error_count}] Port: {socks_port}, Target: {data['address']}:{data['port']}, Error: {str(e)}")
 
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[{socks_port}] Test proxy exception: {e}")
     finally:
+        # ГАРАНТИРОВАННЫЙ порядок очистки: 1. Процесс, 2. Файл, 3. Возврат порта
         if proc:
             proc.terminate()
             try:
@@ -303,6 +337,13 @@ def test_proxy(link, data, socks_port, port_queue):
     return None
 
 def main():
+    if not os.path.exists('./xray'):
+        print("ERROR: ./xray binary not found in current directory!")
+        print("Files in current directory:", os.listdir('.'))
+        sys.exit(1)
+    
+    os.chmod('./xray', 0o755)
+    
     print("Fetching proxy lists...")
     raw_links = set()
     for url in SOURCES:
@@ -329,6 +370,8 @@ def main():
             valid_links.append((link, data))
 
     print(f"Valid parsed proxies: {len(valid_links)}")
+    if valid_links:
+        print("Sample parsed proxy:", valid_links[0][1])
     
     random.shuffle(valid_links)
     to_test = valid_links[:500]
