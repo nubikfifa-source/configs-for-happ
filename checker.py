@@ -6,7 +6,6 @@ import base64
 import random
 import urllib.parse
 import subprocess
-import requests
 from queue import Queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -40,7 +39,7 @@ def parse_proxy(link):
                     'port': int(data.get('port')),
                     'uuid': data.get('id'),
                     'network': data.get('net', 'tcp'),
-                    'security': data.get('tls', 'none'),
+                    'security': data.get('tls') or 'none',
                     'sni': data.get('sni', data.get('add', '')),
                     'path': data.get('path', ''),
                     'host': data.get('host', ''),
@@ -94,29 +93,52 @@ def parse_proxy(link):
             
         elif link.startswith('ss://'):
             parsed = urllib.parse.urlparse(link)
-            userinfo = parsed.username
-            method, password = '', ''
+            method, password, address, port = '', '', '', ''
             
+            # Attempt 1: SIP002 (userinfo is base64(method:password))
             try:
-                decoded = get_base64_decoded(userinfo)
-                if ':' in decoded:
-                    method, password = decoded.split(':', 1)
-                else:
-                    method, password = userinfo.split(':', 1)
+                decoded_user = get_base64_decoded(parsed.username)
+                if ':' in decoded_user:
+                    method, password = decoded_user.split(':', 1)
+                    address = parsed.hostname
+                    port = parsed.port
             except Exception:
-                if ':' in userinfo:
-                    method, password = userinfo.split(':', 1)
-                else:
-                    return None
-            
-            return {
-                'protocol': 'shadowsocks',
-                'address': parsed.hostname,
-                'port': parsed.port,
-                'method': method,
-                'password': password,
-                'name': urllib.parse.unquote(parsed.fragment) or 'SS'
-            }
+                pass
+
+            # Attempt 2: Legacy format (everything after ss:// up to # is base64(method:password@host:port))
+            if not method or not password or not address:
+                try:
+                    payload = link[5:] # remove 'ss://'
+                    if '#' in payload:
+                        payload = payload.split('#')[0]
+                    
+                    decoded_legacy = get_base64_decoded(payload)
+                    if '@' in decoded_legacy:
+                        user_part, host_part = decoded_legacy.rsplit('@', 1)
+                        if ':' in user_part:
+                            method, password = user_part.split(':', 1)
+                        
+                        if ':' in host_part:
+                            # Handle IPv6 [::1]:port or standard host:port
+                            if host_part.startswith('[') and ']' in host_part:
+                                address = host_part.split(']')[0] + ']'
+                                port = int(host_part.split(']:')[-1])
+                            else:
+                                address, port_str = host_part.rsplit(':', 1)
+                                port = int(port_str)
+                except Exception:
+                    pass
+
+            if method and password and address and port:
+                return {
+                    'protocol': 'shadowsocks',
+                    'address': address,
+                    'port': int(port),
+                    'method': method,
+                    'password': password,
+                    'name': urllib.parse.unquote(parsed.fragment) or 'SS'
+                }
+                
     except Exception:
         return None
     
@@ -146,7 +168,7 @@ def build_config(data, socks_port):
         stream["security"] = data['security']
         
         if data['security'] == 'tls':
-            stream["tlsSettings"] = {"serverName": data['sni'], "allowInsecure": False}
+            stream["tlsSettings"] = {"serverName": data['sni'], "allowInsecure": True}
         elif data['security'] == 'reality':
             stream["realitySettings"] = {
                 "serverName": data['sni'],
@@ -172,7 +194,7 @@ def build_config(data, socks_port):
         stream["network"] = data['network']
         stream["security"] = data['security']
         if data['security'] == 'tls':
-            stream["tlsSettings"] = {"serverName": data['sni'], "allowInsecure": False}
+            stream["tlsSettings"] = {"serverName": data['sni'], "allowInsecure": True}
         if data['network'] == 'ws':
             stream["wsSettings"] = {"path": data['path'], "headers": {"Host": data['host']} if data['host'] else {}}
 
@@ -183,7 +205,7 @@ def build_config(data, socks_port):
         stream = outbound["streamSettings"]
         stream["network"] = data['network']
         stream["security"] = "tls"
-        stream["tlsSettings"] = {"serverName": data['sni'], "allowInsecure": False}
+        stream["tlsSettings"] = {"serverName": data['sni'], "allowInsecure": True}
         if data['network'] == 'ws':
             stream["wsSettings"] = {"path": data['path'], "headers": {"Host": data['host']} if data['host'] else {}}
 
@@ -200,8 +222,12 @@ def build_config(data, socks_port):
 
 def test_proxy(link, data, socks_port, port_queue):
     config_path = f"/tmp/xray_config_{socks_port}.json"
-    with open(config_path, 'w') as f:
-        json.dump(build_config(data, socks_port), f)
+    try:
+        with open(config_path, 'w') as f:
+            json.dump(build_config(data, socks_port), f)
+    except Exception:
+        port_queue.put(socks_port)
+        return None
 
     proc = None
     try:
@@ -210,23 +236,38 @@ def test_proxy(link, data, socks_port, port_queue):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
-        time.sleep(0.4)
-        start_time = time.time()
-
-        proxies = {
-            'http': f'socks5h://127.0.0.1:{socks_port}',
-            'https': f'socks5h://127.0.0.1:{socks_port}'
-        }
         
-        for _ in range(2):
+        time.sleep(1.5)
+        
+        if proc.poll() is not None:
+            return None
+
+        urls_to_test = [
+            'http://www.gstatic.com/generate_204',
+            'http://clients3.google.com/generate_204',
+            'http://www.google.com/generate_204'
+        ]
+        
+        for url in urls_to_test:
             try:
-                response = requests.get(
-                    'http://www.gstatic.com/generate_204',
-                    proxies=proxies,
-                    timeout=3.0
+                start_time = time.time()
+                
+                result = subprocess.run(
+                    [
+                        'curl', '-s', '-o', '/dev/null', '-w', '%{http_code}',
+                        '-x', f'socks5h://127.0.0.1:{socks_port}',
+                        '--connect-timeout', '4',
+                        '--max-time', '5',
+                        url
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=6
                 )
-                if response.status_code in (200, 204):
-                    ping = int((time.time() - start_time) * 1000)
+                
+                ping = int((time.time() - start_time) * 1000)
+                
+                if result.stdout.strip() in ('200', '204'):
                     return {
                         'link': link, 
                         'name': data.get('name', 'Proxy'), 
@@ -234,21 +275,30 @@ def test_proxy(link, data, socks_port, port_queue):
                         'protocol': data['protocol'],
                         'original_b64': data.get('original_b64', '')
                     }
-            except requests.exceptions.RequestException:
-                time.sleep(0.3)
+            except Exception:
+                continue
 
     except Exception:
         pass
     finally:
-        port_queue.put(socks_port)
         if proc:
             proc.terminate()
             try:
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+        
         if os.path.exists(config_path):
-            os.remove(config_path)
+            try:
+                os.remove(config_path)
+            except Exception:
+                pass
+        
+        port_queue.put(socks_port)
 
     return None
 
@@ -257,8 +307,11 @@ def main():
     raw_links = set()
     for url in SOURCES:
         try:
-            resp = requests.get(url, timeout=10)
-            text = resp.text
+            resp = subprocess.run(['curl', '-s', '-m', '10', url], capture_output=True, text=True)
+            text = resp.stdout
+            if not text:
+                continue
+                
             try:
                 decoded = get_base64_decoded(text)
                 raw_links.update(decoded.splitlines())
@@ -278,7 +331,7 @@ def main():
     print(f"Valid parsed proxies: {len(valid_links)}")
     
     random.shuffle(valid_links)
-    to_test = valid_links[:300]
+    to_test = valid_links[:500]
     print(f"Testing top {len(to_test)} random proxies...")
 
     results = []
