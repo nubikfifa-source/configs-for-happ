@@ -2,8 +2,8 @@ name: Hourly Proxy Update
 
 on:
   schedule:
-    - cron: '0 * * * *' # Каждый час
-  workflow_dispatch: # Ручной запуск
+    - cron: '0 * * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -32,6 +32,20 @@ jobs:
           
           echo "✅ Verifying genuine Xray installation:"
           ./xray version
+          
+          echo "📋 Testing Xray with minimal config..."
+          cat > /tmp/test_xray.json << 'EOF'
+          {
+            "log": {"loglevel": "debug", "access": "/tmp/test_access.log", "error": "/tmp/test_error.log"},
+            "inbounds": [{"port": 10808, "listen": "127.0.0.1", "protocol": "socks", "settings": {"auth": "noauth", "udp": false}}],
+            "outbounds": [{"protocol": "freedom", "settings": {}}]
+          }
+          EOF
+          timeout 3 ./xray run -c /tmp/test_xray.json || true
+          echo "--- Test access log ---"
+          cat /tmp/test_access.log 2>/dev/null || echo "(no access log)"
+          echo "--- Test error log ---"
+          cat /tmp/test_error.log 2>/dev/null || echo "(no error log)"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -44,9 +58,24 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run proxy checker
+        id: checker
         run: python checker.py
+        continue-on-error: true
+
+      - name: Upload crash logs as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-crash-logs-${{ github.run_number }}
+          path: |
+            xray_crash_log.txt
+            /tmp/xray_crash_logs/
+            sub.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Commit and push if changed
+        if: steps.checker.outcome == 'success'
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
