@@ -17,25 +17,21 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Cache Xray binary
-        id: cache-xray
-        uses: actions/cache@v4
-        with:
-          path: ./xray
-          key: xray-linux-64-latest
-
-      - name: Download Xray if not cached
-        if: steps.cache-xray.outputs.cache-hit != 'true'
+      - name: Force download genuine Xray-core
         run: |
-          echo "Downloading latest Xray-core..."
-          curl -L -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          echo "🧹 Removing any fake, cached, or tracked xray binaries..."
+          rm -f ./xray ./xray.zip
+          
+          echo "⬇️ Downloading latest official Xray-core from XTLS..."
+          curl -sL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          
+          echo "📦 Extracting binary..."
           unzip -o xray.zip xray
           chmod +x xray
-          rm xray.zip
-          echo "Xray downloaded and made executable."
-
-      - name: Ensure Xray is executable
-        run: chmod +x ./xray
+          rm -f xray.zip
+          
+          echo "✅ Verifying genuine Xray installation:"
+          ./xray version
 
       - name: Set up Python
         uses: actions/setup-python@v5
