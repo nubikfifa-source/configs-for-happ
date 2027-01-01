@@ -14,25 +14,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
 
-      - name: Nuke any fake/cached xray binary
+      - name: Remove fake xray and download OFFICIAL version
         run: |
-          echo "🧹 Уничтожение любых следов фейкового xray..."
+          echo "🧹 Удаляем фейковый xray..."
           rm -f ./xray ./xray.zip
           
-          # Если файл был случайно закоммичен в репозиторий, удаляем его из отслеживания Git
-          if git ls-files --error-unmatch ./xray >/dev/null 2>&1; then
-            echo "⚠️ Файл xray был в репозитории! Удаляем его из Git..."
-            git rm --cached ./xray
-            git commit -m "chore: remove fake xray binary from tracking"
-            git push
+          # Если xray был в Git, удаляем его из отслеживания
+          if git ls-files | grep -q "^xray$"; then
+            git rm --cached ./xray || true
+            git commit -m "chore: remove fake xray binary" || true
+            git push || true
           fi
-
-      - name: Download OFFICIAL Xray-core
-        run: |
-          echo "⬇️ Скачивание ОФИЦИАЛЬНОГО Xray-core с XTLS..."
+          
+          echo "⬇️ Скачиваем НАСТОЯЩИЙ Xray-core с XTLS..."
           curl -sL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           
           echo "📦 Распаковка..."
@@ -40,9 +35,8 @@ jobs:
           chmod +x xray
           rm -f xray.zip
           
-          echo "✅ Проверка подлинности Xray:"
+          echo "✅ Проверка версии (должна быть go1.22.x или go1.23.x):"
           ./xray version
-          echo "Если выше вы видите go1.22.x или go1.23.x — всё отлично. Если go1.27.5 — скачивание не сработало."
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -55,33 +49,17 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run proxy checker
-        id: checker
         run: python checker.py
-        continue-on-error: true
-
-      - name: Upload crash logs as artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: xray-crash-logs-${{ github.run_number }}
-          path: |
-            xray_crash_log.txt
-            /tmp/xray_crash_logs/
-            sub.txt
-          if-no-files-found: ignore
-          retention-days: 7
 
       - name: Commit and push if changed
-        if: steps.checker.outcome == 'success'
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add sub.txt
           
           if ! git diff --staged --quiet; then
-            echo "Changes detected in sub.txt. Committing..."
             git commit -m "chore: update sub.txt $(date +'%Y-%m-%d %H:%M:%S UTC')"
             git push
           else
-            echo "No changes to sub.txt. Nothing to commit."
+            echo "No changes to sub.txt"
           fi
