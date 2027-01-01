@@ -99,7 +99,7 @@ def parse_proxy(link):
             parsed = urllib.parse.urlparse(link)
             method, password, address, port = '', '', '', ''
             
-            # Попытка 1: SIP002
+            # Попытка 1: SIP002 (userinfo закодирован как base64(method:password))
             try:
                 decoded_user = get_base64_decoded(parsed.username)
                 if ':' in decoded_user:
@@ -109,7 +109,7 @@ def parse_proxy(link):
             except Exception:
                 pass
 
-            # Попытка 2: Legacy формат
+            # Попытка 2: Legacy формат (вся строка после ss:// до # закодирована как base64(method:password@host:port))
             if not method or not password or not address:
                 try:
                     payload = link[5:]
@@ -148,12 +148,12 @@ def parse_proxy(link):
     return None
 
 def build_config(data, socks_port):
+    # Убран sniffing, так как он часто вызывает нестабильность в кастомных сборках Xray
     inbound = {
         "port": socks_port,
         "listen": "127.0.0.1",
         "protocol": "socks",
-        "settings": {"auth": "noauth", "udp": False},
-        "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}
+        "settings": {"auth": "noauth", "udp": False}
     }
 
     outbound = {"protocol": data['protocol'], "settings": {}, "streamSettings": {}}
@@ -224,7 +224,7 @@ def build_config(data, socks_port):
         }
 
     return {
-        "log": {"loglevel": "error"},
+        "log": {"loglevel": "warning"},
         "inbounds": [inbound],
         "outbounds": [outbound]
     }
@@ -245,23 +245,24 @@ def test_proxy(link, data, socks_port, port_queue):
 
     proc = None
     try:
-        # text=True гарантирует, что stderr будет строкой, а не байтами
+        # ВАЖНО: Перехватываем И stdout, И stderr, чтобы не пропустить ошибку, 
+        # если Xray выводит её в stdout (что объясняет пустой stderr в логах)
         proc = subprocess.Popen(
             ['./xray', 'run', '-c', config_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True
         )
         
         time.sleep(1.5)
         
         if proc.poll() is not None:
-            stdout, stderr = proc.communicate()
+            output = proc.stdout.read() if proc.stdout else ""
             print(f"[{socks_port}] Xray crashed immediately. Target: {data['address']}:{data['port']} ({data['protocol']})")
             print(f"  -> ReturnCode: {proc.returncode}")
-            print(f"  -> Stderr: {repr(stderr)}")
+            print(f"  -> Output: {repr(output)}")
             if config_dict:
-                print(f"  -> Config snippet: {json.dumps(config_dict)[:300]}...")
+                print(f"  -> Full Config: {json.dumps(config_dict, indent=2)}")
             return None
 
         test_urls = [
@@ -323,6 +324,7 @@ def test_proxy(link, data, socks_port, port_queue):
     except Exception as e:
         print(f"[{socks_port}] Test proxy exception: {e}")
     finally:
+        # 1. ГАРАНТИРОВАННО завершаем процесс Xray ПЕРЕД возвратом порта
         if proc:
             proc.terminate()
             try:
@@ -334,12 +336,14 @@ def test_proxy(link, data, socks_port, port_queue):
                 except Exception:
                     pass
         
+        # 2. Удаляем временный файл
         if os.path.exists(config_path):
             try:
                 os.remove(config_path)
             except Exception:
                 pass
         
+        # 3. Возвращаем порт в очередь строго в самой последней строке блока finally
         port_queue.put(socks_port)
 
     return None
@@ -365,6 +369,13 @@ def main():
     else:
         print("ERROR: ./xray binary NOT FOUND!")
         sys.exit(1)
+
+    print("Checking for curl...")
+    curl_check = subprocess.run(['curl', '--version'], capture_output=True, text=True)
+    if curl_check.returncode != 0:
+        print("WARNING: curl might not be installed or working correctly.")
+    else:
+        print("curl is available.")
     print("="*60)
 
     print("Fetching proxy lists...")
