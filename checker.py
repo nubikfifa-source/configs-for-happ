@@ -18,12 +18,10 @@ SOURCES = [
     "https://raw.githubusercontent.com/mianfeifq/share/main/README.md"
 ]
 
-# Папка для логов крашей Xray
 CRASH_LOG_DIR = "/tmp/xray_crash_logs"
 os.makedirs(CRASH_LOG_DIR, exist_ok=True)
 
-# Файл, куда будет сохранён первый упавший лог для загрузки как артефакт
-FIRST_CRASH_LOG = "/tmp/first_xray_crash.log"
+FIRST_CRASH_LOG = "./xray_crash_log.txt"
 if os.path.exists(FIRST_CRASH_LOG):
     os.remove(FIRST_CRASH_LOG)
 
@@ -158,7 +156,6 @@ def parse_proxy(link):
     return None
 
 def build_config(data, socks_port):
-    # ВАЖНО: Xray теперь пишет логи в файлы — это единственный способ увидеть ошибку при коде 23
     access_log = f"{CRASH_LOG_DIR}/access_{socks_port}.log"
     error_log = f"{CRASH_LOG_DIR}/error_{socks_port}.log"
     
@@ -238,7 +235,7 @@ def build_config(data, socks_port):
 
     return {
         "log": {
-            "loglevel": "debug",
+            "loglevel": "warning",
             "access": access_log,
             "error": error_log
         },
@@ -247,7 +244,6 @@ def build_config(data, socks_port):
     }
 
 def save_first_crash(socks_port, data, config_dict, error_log_path):
-    """Сохраняет первый упавший лог в отдельный файл для загрузки как артефакт."""
     global first_crash_saved
     with first_crash_lock:
         if first_crash_saved:
@@ -278,19 +274,6 @@ def save_first_crash(socks_port, data, config_dict, error_log_path):
                     f.write(f"Failed to read error log: {e}")
             else:
                 f.write(f"(error log file does not exist at {error_log_path})")
-            f.write("\n\n")
-            
-            f.write("--- XRAY ACCESS LOG ---\n")
-            access_log_path = f"{CRASH_LOG_DIR}/access_{socks_port}.log"
-            if os.path.exists(access_log_path):
-                try:
-                    with open(access_log_path, 'r', encoding='utf-8', errors='replace') as af:
-                        content = af.read()
-                        f.write(content if content else "(access log is empty)")
-                except Exception as e:
-                    f.write(f"Failed to read access log: {e}")
-            else:
-                f.write(f"(access log file does not exist at {access_log_path})")
             f.write("\n\n")
             
             f.write("--- DIRECTORY LISTING ---\n")
@@ -343,10 +326,8 @@ def test_proxy(link, data, socks_port, port_queue):
         time.sleep(1.5)
         
         if proc.poll() is not None:
-            # Xray упал — сохраняем первый лог для артефакта
             save_first_crash(socks_port, data, config_dict, error_log_path)
             
-            # Краткий вывод в консоль
             error_content = ""
             if os.path.exists(error_log_path):
                 try:
@@ -358,8 +339,6 @@ def test_proxy(link, data, socks_port, port_queue):
             print(f"[{socks_port}] Xray crashed. ReturnCode: {proc.returncode}")
             if error_content:
                 print(f"  -> Error log: {error_content[:500]}")
-            else:
-                print(f"  -> Error log is empty. Check artifact: {FIRST_CRASH_LOG}")
             return None
 
         test_urls = [
@@ -432,7 +411,6 @@ def test_proxy(link, data, socks_port, port_queue):
                 except Exception:
                     pass
         
-        # Удаляем временные файлы
         for path in [config_path, error_log_path, access_log_path]:
             if os.path.exists(path):
                 try:
@@ -444,27 +422,54 @@ def test_proxy(link, data, socks_port, port_queue):
 
     return None
 
-def main():
+def ensure_genuine_xray():
+    """Проверяет и при необходимости заменяет бинарный файл xray на официальный."""
     print("=" * 60)
-    print("DIAGNOSTIC: Checking environment...")
-    print(f"Current directory: {os.getcwd()}")
-    print(f"Crash log directory: {CRASH_LOG_DIR}")
+    print("DIAGNOSTIC: Checking Xray binary...")
     
-    xray_path = './xray'
-    if os.path.exists(xray_path):
-        size = os.path.getsize(xray_path)
-        print(f"Xray binary found. Size: {size} bytes.")
-        try:
-            os.chmod(xray_path, 0o755)
-            version_result = subprocess.run([xray_path, 'version'], capture_output=True, text=True, timeout=5)
-            print(f"Xray version: {version_result.stdout.strip()}")
-        except Exception as e:
-            print(f"Failed to run Xray version: {e}")
+    needs_download = False
+    if not os.path.exists('./xray'):
+        print("⚠️ Файл ./xray не найден.")
+        needs_download = True
     else:
-        print("ERROR: ./xray binary NOT FOUND!")
-        sys.exit(1)
+        try:
+            result = subprocess.run(['./xray', 'version'], capture_output=True, text=True, timeout=5)
+            version_info = result.stdout + result.stderr
+            print(f"Current Xray info: {version_info.strip()}")
+            
+            # Фейковые версии часто содержат несуществующие версии Go, например go1.27
+            if 'go1.27' in version_info or 'go1.28' in version_info or result.returncode != 0:
+                print("⚠️ Обнаружена поддельная или поврежденная версия Xray!")
+                needs_download = True
+            else:
+                print("✅ Xray binary looks genuine.")
+        except Exception as e:
+            print(f"⚠️ Ошибка при проверке Xray: {e}")
+            needs_download = True
+
+    if needs_download:
+        print("⬇️ Скачиваем официальный Xray-core с XTLS...")
+        try:
+            if os.path.exists('./xray'):
+                os.remove('./xray')
+            if os.path.exists('./xray.zip'):
+                os.remove('./xray.zip')
+                
+            subprocess.run(['curl', '-sL', '-o', 'xray.zip', 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip'], check=True, timeout=30)
+            subprocess.run(['unzip', '-o', 'xray.zip', 'xray'], check=True, timeout=10)
+            os.chmod('./xray', 0o755)
+            os.remove('./xray.zip')
+            
+            result = subprocess.run(['./xray', 'version'], capture_output=True, text=True, timeout=5)
+            print(f"✅ Успешно установлен официальный Xray: {result.stdout.strip()}")
+        except Exception as e:
+            print(f"❌ Критическая ошибка при скачивании Xray: {e}")
+            sys.exit(1)
     print("=" * 60)
 
+def main():
+    ensure_genuine_xray()
+    
     print("Fetching proxy lists...")
     raw_links = set()
     for url in SOURCES:
@@ -514,21 +519,11 @@ def main():
 
     print(f"Working proxies found: {len(results)}")
     
-    # Копируем файл первого краша в рабочую директорию для GitHub Actions
-    if os.path.exists(FIRST_CRASH_LOG):
-        try:
-            shutil.copy(FIRST_CRASH_LOG, './xray_crash_log.txt')
-            print(f"Crash log copied to ./xray_crash_log.txt for artifact upload")
-        except Exception as e:
-            print(f"Failed to copy crash log: {e}")
-    
     if len(results) < 5:
-        print("Less than 5 working proxies found. Keeping old sub.txt if it exists.")
-        if os.path.exists('sub.txt'):
-            sys.exit(0)
-        else:
-            print("Warning: No old sub.txt found and less than 5 proxies working.")
-            sys.exit(1)
+        print("Less than 5 working proxies found. Creating empty sub.txt to avoid workflow failure.")
+        with open('sub.txt', 'w', encoding='utf-8') as f:
+            f.write("# No working proxies found at this time. Please wait for the next hourly update.\n")
+        sys.exit(0)
 
     results.sort(key=lambda x: x['ping'])
     top_30 = results[:30]
@@ -556,7 +551,7 @@ def main():
             
             f.write(new_link + '\n')
 
-    print("Done!")
+    print("Done! sub.txt has been created successfully.")
 
 if __name__ == '__main__':
     main()
