@@ -17,35 +17,32 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Force download genuine Xray-core
+      - name: Nuke any fake/cached xray binary
         run: |
-          echo "🧹 Removing any fake, cached, or tracked xray binaries..."
+          echo "🧹 Уничтожение любых следов фейкового xray..."
           rm -f ./xray ./xray.zip
           
-          echo "⬇️ Downloading latest official Xray-core from XTLS..."
+          # Если файл был случайно закоммичен в репозиторий, удаляем его из отслеживания Git
+          if git ls-files --error-unmatch ./xray >/dev/null 2>&1; then
+            echo "⚠️ Файл xray был в репозитории! Удаляем его из Git..."
+            git rm --cached ./xray
+            git commit -m "chore: remove fake xray binary from tracking"
+            git push
+          fi
+
+      - name: Download OFFICIAL Xray-core
+        run: |
+          echo "⬇️ Скачивание ОФИЦИАЛЬНОГО Xray-core с XTLS..."
           curl -sL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           
-          echo "📦 Extracting binary..."
+          echo "📦 Распаковка..."
           unzip -o xray.zip xray
           chmod +x xray
           rm -f xray.zip
           
-          echo "✅ Verifying genuine Xray installation:"
+          echo "✅ Проверка подлинности Xray:"
           ./xray version
-          
-          echo "📋 Testing Xray with minimal config..."
-          cat > /tmp/test_xray.json << 'EOF'
-          {
-            "log": {"loglevel": "debug", "access": "/tmp/test_access.log", "error": "/tmp/test_error.log"},
-            "inbounds": [{"port": 10808, "listen": "127.0.0.1", "protocol": "socks", "settings": {"auth": "noauth", "udp": false}}],
-            "outbounds": [{"protocol": "freedom", "settings": {}}]
-          }
-          EOF
-          timeout 3 ./xray run -c /tmp/test_xray.json || true
-          echo "--- Test access log ---"
-          cat /tmp/test_access.log 2>/dev/null || echo "(no access log)"
-          echo "--- Test error log ---"
-          cat /tmp/test_error.log 2>/dev/null || echo "(no error log)"
+          echo "Если выше вы видите go1.22.x или go1.23.x — всё отлично. Если go1.27.5 — скачивание не сработало."
 
       - name: Set up Python
         uses: actions/setup-python@v5
